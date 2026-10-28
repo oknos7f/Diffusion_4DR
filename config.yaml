@@ -1,28 +1,46 @@
+hpo:
+  n_trials: 15
+  n_startup_trials: 3
+  n_warmup_steps: 1000        # Prune unpromising trials after 1000 steps (4 validation intervals)
+  study_name: "ldm_controlnet_hpo"
+  storage_url: "sqlite:///hpo_experiment.db"
+  
+  search_space:
+    learning_rate: [0.000005, 0.00005]  # 5e-6 ~ 5e-5 (log-scale)
+    micro_batch_size: [1, 2]
+    batch_size: [4, 8, 16]
+    weight_decay: [0.0001, 0.05]        # 1e-4 ~ 5e-2 (log-scale)
+    warmup_steps: [200, 700]
+    lr_scheduler: ["cosine_with_warmup", "constant_with_warmup"]
+
 hardware:
   device: "cuda"
   mixed_precision: "bf16"
-  gradient_checkpointing: false
-  use_8bit_adam: false
-  enable_sdpa: true
+  gradient_checkpointing: false  # False preserves max training throughput on 16GB VRAM
+  use_8bit_adam: false           # Standard PyTorch AdamW with bf16 is fully supported and fast
+  enable_sdpa: true              # PyTorch 2.x Scaled Dot-Product Attention (FlashAttention)
   dataloader_num_workers: 4
 
 training:
-  batch_size: 8
-  micro_batch_size: 4
-  learning_rate: 2.0e-5
-  max_train_steps: 11260
-  gradient_accumulation_steps: 2
+  max_train_steps: 7000
+  val_loss_frequency: 250        # Synchronized with Optuna pruner evaluation interval
+  lr_scheduler: "cosine_with_warmup"
+  is_sample_count: 500           # Sufficient sample count for final best model Inception Score
 
 data:
   rpc_num_points: 4096
   rgb_raw_width: 2560
   rgb_raw_height: 720
   rgb_target_resolution: 512
-  dataset_size: 9008
+  dataset_size: 9000
+  train_idx_path: "dataset/splits/train_idx.npy"
+  val_idx_path: "dataset/splits/val_idx.npy"
 
 model:
   backbone: "sd15"
-  encoder: "pointnet"
+  encoder: "controlnet"
+  model_id: "runwayml/stable-diffusion-v1-5"
   unet_frozen: true
   vae_frozen: true
-  train_cross_attention_only: true
+  conditioning_channels: 3
+  output_dir: "outputs"
