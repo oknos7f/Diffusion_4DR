@@ -4,7 +4,7 @@ import numpy as np
 # 0, 1, 2, 3, 4, 5, 6,  7,   8,     9,     10
 # r, a, e, x, y, z, pw, dop, idx_r, idx_a, idx_e
 
-path = r'../dataset/data/radar_tensor/rpc_00033.npy'
+path = r'Diffusion_4DR/dataset/conditions/0500032.npy'
 data = np.load(path, mmap_mode='r')
 
 print(data.shape)
