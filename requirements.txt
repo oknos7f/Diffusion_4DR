@@ -4,6 +4,9 @@ diffusers[torch]
 transformers
 accelerate
 bitsandbytes
+transformers
+accelerate
+bitsandbytes
 numpy
 pillow
 PyYAML
