@@ -12,6 +12,7 @@ def get_model(backbone: str, encoder: str = "controlnet", config: dict = None):
     """
     config = config or {}
     model_cfg = config.get("model", {})
+    hw_cfg = config.get("hardware", {})
 
     if encoder not in ("controlnet", "pointnet", None):
         raise ValueError(f"Unsupported encoder/conditioning type: '{encoder}'. Expected 'controlnet'.")
@@ -20,6 +21,7 @@ def get_model(backbone: str, encoder: str = "controlnet", config: dict = None):
         "unet_frozen": True,
         "vae_frozen": model_cfg.get("vae_frozen", True),
         "conditioning_channels": model_cfg.get("conditioning_channels", 3),
+        "vae_slicing": bool(hw_cfg.get("vae_slicing", False)),
     }
     if "model_id" in model_cfg:
         model_kwargs["model_id"] = model_cfg["model_id"]

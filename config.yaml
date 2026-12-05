@@ -1,40 +1,101 @@
+# ==============================================================================
+# Default Profile: NVIDIA RTX 4080 SUPER (16 GB VRAM) — Full HPO & Training
+# For local RTX 4050 (6 GB VRAM) E2E / Smoke Test, run with `--local`.
+# ==============================================================================
+
 hpo:
-  n_trials: 15
+  n_trials: 10
   n_startup_trials: 3
   n_warmup_steps: 1000        # Prune unpromising trials after 1000 steps (4 validation intervals)
-  study_name: "ldm_controlnet_hpo"
+  study_name: "tj4d_ldm_controlnet_hpo"
   storage_url: "sqlite:///hpo_experiment.db"
-  
+
   search_space:
-    learning_rate: [0.000005, 0.00005]  # 5e-6 ~ 5e-5 (log-scale)
-    micro_batch_size: [1, 2]
+    learning_rate: [0.00001, 0.0001]    # 1e-5 ~ 1e-4 (log-scale)
+    micro_batch_size: [2, 4]            # High Tensor Core utilization on 16GB VRAM (RTX 4080 SUPER)
     batch_size: [4, 8, 16]
     weight_decay: [0.0001, 0.05]        # 1e-4 ~ 5e-2 (log-scale)
-    warmup_steps: [200, 700]
-    lr_scheduler: ["cosine_with_warmup", "constant_with_warmup"]
+    warmup_steps: [100, 500]
+    lr_scheduler: ["cosine", "constant_with_warmup"]
 
 hardware:
   device: "cuda"
   mixed_precision: "bf16"
-  gradient_checkpointing: false  # False preserves max training throughput on 16GB VRAM
-  use_8bit_adam: false           # Standard PyTorch AdamW with bf16 is fully supported and fast
+  bf16_weights: false            # Frozen VAE/UNet in bf16; Trainable ControlNet/Adapter in fp32 master weights
+  gradient_checkpointing: false  # Disabled on 16GB VRAM for max training throughput (~30% faster)
+  vae_slicing: false             # Batched VAE encode/decode on 16GB VRAM
+  ema_on_cpu: false              # Fast GPU EMA updates
+  use_8bit_adam: false           # Native fused fp32 AdamW (higher precision & throughput than 8-bit)
+  fused_adamw: true              # PyTorch fused CUDA AdamW kernel
   enable_sdpa: true              # PyTorch 2.x Scaled Dot-Product Attention (FlashAttention)
+  empty_cache_on_val: false      # Avoid unnecessary CUDA allocator flushes on 16GB VRAM
   dataloader_num_workers: 4
+  prefetch_factor: 4
+  precache_num_workers: 8        # Parallel 2D condition map pre-processing threads
 
 training:
   max_train_steps: 7000
   val_loss_frequency: 250        # Synchronized with Optuna pruner evaluation interval
-  lr_scheduler: "cosine_with_warmup"
-  is_sample_count: 500           # Sufficient sample count for final best model Inception Score
+  max_val_batches: 120           # Cap per-interval val batches for fast evaluation (set null for full val)
+  eval_chunk_size: 8             # Generate all 8 evaluation samples in a single batched pass on 16GB VRAM
+  is_batch_size: 8               # Batched IS generation on 16GB VRAM
+  num_inference_steps: 25        # DDIM sampling steps for visual validation
+  consistency_seeds: [42, 123, 777]  # Multi-seed seeds for same-RPC spatial consistency verification
+  lr_scheduler: "cosine"
+  is_sample_count: 500           # Sample count for final best model Inception Score
+
+# Local profile applied automatically when running with `--local` (RTX 4050 6GB E2E / Smoke Test only)
+local_profile:
+  hardware:
+    bf16_weights: true             # Keep weights in bf16 to stay under 5.2GB VRAM (prevents Windows WDDM spilling)
+    gradient_checkpointing: true   # Required on 6GB VRAM
+    vae_slicing: true              # Lowers peak VAE decode/encode memory on 6GB VRAM
+    ema_on_cpu: false              # GPU bf16 EMA (~720MB VRAM, ~0.01s/step)
+    use_8bit_adam: true            # bitsandbytes 8-bit AdamW saves ~2.1GB VRAM on 6GB GPU
+    fused_adamw: false
+    empty_cache_on_val: true
+    dataloader_num_workers: 0      # Avoids ~15s Windows multiprocessing spawn overhead in fast local smoke test
+    prefetch_factor: 2
+    precache_num_workers: 4
+  training:
+    max_epochs: 2
+    max_train_steps: 12
+    val_loss_frequency: 6
+    max_train_samples: 24
+    max_val_samples: 12
+    max_val_batches: 12
+    micro_batch_size: 1
+    batch_size: 4
+    gradient_accumulation_steps: 4
+    learning_rate: 0.0001
+    warmup_steps: 3
+    eval_chunk_size: 2
+    is_batch_size: 2
+    num_inference_steps: 10
+    consistency_seeds: [42, 123]
+    eval_step_zero: true
 
 data:
-  rpc_num_points: 4096
-  rgb_raw_width: 2560
-  rgb_raw_height: 720
+  dataset_name: "TJ4DRadSet"
+  data_dir: "dataset"
+  rgb_raw_width: 1280
+  rgb_raw_height: 960
   rgb_target_resolution: 512
-  dataset_size: 9000
-  train_idx_path: "dataset/splits/train_idx.npy"
-  val_idx_path: "dataset/splits/val_idx.npy"
+  holdout_sequences: ["05", "37"]        # Entire scenes isolated to dataset/samples (zero data leakage)
+  include_unlabeled_train_frames: false  # Official ImageSets/train.txt (5,706) + val.txt minus holdout (1,669)
+  cache_dir: "cache/conditions_2d"       # Workspace-local cache (never modifies original dataset)
+  splits_dir: "outputs/splits"
+  projection:
+    # Zero depth/SNR/multipath filtering: retain ALL forward camera-visible radar points
+    depth_min_ref: 0.0
+    depth_max_ref: 405.0
+    power_knee_db: 22.0
+    power_max_db: 38.0
+    vr_knee: 12.0
+    vr_max: 35.0
+    radius_near: 4
+    radius_mid: 3
+    radius_far: 2
 
 model:
   backbone: "sd15"

@@ -1,39 +1,120 @@
+import contextlib
+import copy
+import gc
+import logging
 import os
-import yaml
-import torch
 import shutil
-from torch.utils.data import DataLoader
+from typing import Dict, List, Optional
 
-# Enable TF32 for faster matrix multiplication on RTX 4080 SUPER
+import numpy as np
+import torch
+import yaml
+from accelerate import Accelerator
+from accelerate.utils import DistributedDataParallelKwargs, ProjectConfiguration
+from diffusers.optimization import get_scheduler
+from torch.utils.data import DataLoader
+from torchvision.models import inception_v3
+from torchvision.utils import save_image
+from tqdm.auto import tqdm
+
+# Enable TF32 for faster matrix multiplication on Ampere/Ada GPUs
 torch.backends.cuda.matmul.allow_tf32 = True
 torch.backends.cudnn.allow_tf32 = True
 
-from accelerate import Accelerator
-from accelerate.utils import DistributedDataParallelKwargs, ProjectConfiguration
-from tqdm.auto import tqdm
-from diffusers.training_utils import EMAModel
-from diffusers.optimization import get_scheduler
 try:
     import bitsandbytes as bnb
     _BNB_AVAILABLE = getattr(bnb.cextension, "lib", None) is not None
 except Exception:
     bnb = None
     _BNB_AVAILABLE = False
-from torchvision.utils import save_image
-import numpy as np
-from torchvision.models import inception_v3
-import contextlib
+
 try:
     import optuna
 except ImportError:
     optuna = None
 
-from .dataset import RadarCameraDataset, radar_to_condition_tensor
+from .dataset import (
+    RadarCameraDataset,
+    build_tj4d_splits,
+    load_sample_conditions,
+)
 from .models import get_model
+
+logger = logging.getLogger(__name__)
+
+
+class FlexibleEMAModel:
+    """
+    Lightweight Exponential Moving Average tracker supporting BOTH ControlNet and
+    PhysicsAdapter parameters, with optional CPU shadow storage (`on_cpu=True`) to
+    save ~1.4 GB GPU VRAM on 6GB GPUs.
+    """
+
+    def __init__(self, parameters, decay: float = 0.9999, on_cpu: bool = False):
+        self.decay = float(decay)
+        self.on_cpu = bool(on_cpu)
+        self.num_updates = 0
+        self.shadow_params: List[torch.Tensor] = [
+            p.detach()
+            .to(
+                device="cpu" if on_cpu else p.device,
+                dtype=torch.float32 if on_cpu else p.dtype,
+            )
+            .clone()
+            for p in parameters
+        ]
+        self._backup_params: Optional[List[torch.Tensor]] = None
+
+    @torch.no_grad()
+    def step(self, parameters):
+        self.num_updates += 1
+        effective_decay = min(self.decay, (1.0 + self.num_updates) / (10.0 + self.num_updates))
+        one_minus_decay = 1.0 - effective_decay
+        for s_param, param in zip(self.shadow_params, parameters):
+            if not param.requires_grad:
+                continue
+            p_data = param.detach().to(device=s_param.device, dtype=s_param.dtype)
+            s_param.lerp_(p_data, one_minus_decay)
+
+    @torch.no_grad()
+    def store(self, parameters):
+        self._backup_params = [p.detach().cpu().clone() for p in parameters]
+
+    @torch.no_grad()
+    def copy_to(self, parameters):
+        for s_param, param in zip(self.shadow_params, parameters):
+            param.data.copy_(s_param.to(device=param.device, dtype=param.dtype))
+
+    @torch.no_grad()
+    def restore(self, parameters):
+        if self._backup_params is None:
+            return
+        for b_param, param in zip(self._backup_params, parameters):
+            param.data.copy_(b_param.to(device=param.device, dtype=param.dtype))
+        self._backup_params = None
+
+    def state_dict(self) -> Dict:
+        return {
+            "decay": self.decay,
+            "num_updates": self.num_updates,
+            "shadow_params": [p.cpu() for p in self.shadow_params],
+        }
+
+    def load_state_dict(self, state_dict: Dict):
+        self.decay = float(state_dict.get("decay", self.decay))
+        self.num_updates = int(state_dict.get("num_updates", 0))
+        loaded = state_dict["shadow_params"]
+        if len(loaded) != len(self.shadow_params):
+            raise ValueError(
+                f"EMA parameter count mismatch: expected {len(self.shadow_params)}, got {len(loaded)}"
+            )
+        target_dev = "cpu" if self.on_cpu else self.shadow_params[0].device
+        target_dtype = torch.float32 if self.on_cpu else self.shadow_params[0].dtype
+        self.shadow_params = [p.to(device=target_dev, dtype=target_dtype).clone() for p in loaded]
 
 
 @contextlib.contextmanager
-def ema_scope(ema, parameters):
+def ema_scope(ema: FlexibleEMAModel, parameters):
     parameters = list(parameters)
     ema.store(parameters)
     ema.copy_to(parameters)
@@ -46,24 +127,46 @@ def ema_scope(ema, parameters):
 def load_config(config_path: str) -> dict:
     if config_path is None:
         return {}
-    with open(config_path, "r") as f:
+    with open(config_path, "r", encoding="utf-8") as f:
         return yaml.safe_load(f)
+
+
+def deep_update(base: dict, override: dict) -> dict:
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(base.get(k), dict):
+            deep_update(base[k], v)
+        else:
+            base[k] = v
+    return base
+
+
+def _get_proj_params(data_cfg: dict) -> dict:
+    proj = dict(data_cfg.get("projection", {}) or {})
+    proj["raw_width"] = data_cfg.get("rgb_raw_width", 1280)
+    proj["raw_height"] = data_cfg.get("rgb_raw_height", 960)
+    proj["target_res"] = data_cfg.get("rgb_target_resolution", 512)
+    return proj
 
 
 def calculate_is(features, num_splits=10):
     probs = torch.nn.functional.softmax(torch.from_numpy(features), dim=1).numpy()
     scores = []
+    split_size = max(len(probs) // num_splits, 1)
     for i in range(num_splits):
-        part = probs[i * (len(probs) // num_splits) : (i + 1) * (len(probs) // num_splits), :]
+        part = probs[i * split_size : (i + 1) * split_size, :]
         if len(part) == 0:
             continue
         py = np.mean(part, axis=0)
         scores.append(np.exp(np.mean([np.sum(p * np.log(np.clip(p / py, 1e-10, None))) for p in part])))
-    return np.mean(scores) if scores else 0.0
+    return float(np.mean(scores)) if scores else 0.0
 
 
 def get_inception_features(dataloader_or_tensor, device, num_samples=100):
-    inception = inception_v3(pretrained=True, transform_input=True).to(device)
+    try:
+        from torchvision.models import Inception_V3_Weights
+        inception = inception_v3(weights=Inception_V3_Weights.DEFAULT, transform_input=True).to(device)
+    except Exception:
+        inception = inception_v3(pretrained=True, transform_input=True).to(device)
     inception.eval()
     features = []
     with torch.inference_mode():
@@ -90,7 +193,85 @@ def get_inception_features(dataloader_or_tensor, device, num_samples=100):
     return np.concatenate(features, axis=0)[:num_samples]
 
 
-def calculate_is_for_best_model(trial, config_path):
+@torch.inference_mode()
+def generate_and_save_eval_samples(
+    model,
+    sample_ids: List[str],
+    sample_conds: torch.Tensor,
+    samples_output_dir: str,
+    trial_output_dir: Optional[str] = None,
+    global_step: int = 0,
+    num_inference_steps: int = 25,
+    chunk_size: int = 2,
+    consistency_seeds: Optional[List[int]] = None,
+    save_consistency: bool = False,
+) -> None:
+    """
+    Generates CAM images from the 8 isolated evaluation RPCs and saves them into
+    `outputs/samples/` (and optionally `trial_output_dir`):
+      - `outputs/samples/conditions_grid.png`: 2D projected radar condition maps (4x2)
+      - `outputs/samples/step_{step:06d}_grid.png` & `latest_grid.png`: 8 generated CAMs (4x2)
+      - `outputs/samples/{fid}.png`: individual generated CAM per evaluation RPC
+      - When `save_consistency=True`: generates multiple CAMs per RPC with different random
+        seeds (`consistency_seeds`) and saves `[Condition | Seed_0 | Seed_1 | Seed_2]` per RPC
+        in `outputs/samples/{fid}_consistency.png` and combined `outputs/samples/consistency_grid.png`.
+    """
+    if len(sample_ids) == 0 or sample_conds.numel() == 0:
+        return
+
+    os.makedirs(samples_output_dir, exist_ok=True)
+    conds_cpu = sample_conds.detach().cpu().float()
+    cond_grid_path = os.path.join(samples_output_dir, "conditions_grid.png")
+    if not os.path.exists(cond_grid_path):
+        save_image(conds_cpu, cond_grid_path, nrow=4)
+
+    device = next(model.parameters()).device
+    seeds = list(consistency_seeds) if (save_consistency and consistency_seeds) else [42]
+
+    per_seed_imgs: List[torch.Tensor] = []
+    for seed in seeds:
+        gen_chunks = []
+        for idx_start in range(0, len(sample_ids), chunk_size):
+            chunk = sample_conds[idx_start : idx_start + chunk_size].to(device=device)
+            imgs = model.generate(
+                chunk,
+                num_inference_steps=num_inference_steps,
+                seed=int(seed) + idx_start,
+                use_ddim=True,
+            )
+            gen_chunks.append(imgs.cpu())
+        per_seed_imgs.append(torch.cat(gen_chunks, dim=0))
+
+    primary_imgs = per_seed_imgs[0]
+    save_image(primary_imgs, os.path.join(samples_output_dir, f"step_{global_step:06d}_grid.png"), nrow=4)
+    save_image(primary_imgs, os.path.join(samples_output_dir, "latest_grid.png"), nrow=4)
+    if trial_output_dir:
+        os.makedirs(trial_output_dir, exist_ok=True)
+        save_image(primary_imgs, os.path.join(trial_output_dir, f"sample_{global_step}.png"), nrow=4)
+
+    for i, fid in enumerate(sample_ids):
+        save_image(primary_imgs[i], os.path.join(samples_output_dir, f"{fid}.png"))
+
+    if save_consistency and len(per_seed_imgs) >= 2:
+        all_rows = []
+        for i, fid in enumerate(sample_ids):
+            row_tensors = [conds_cpu[i]] + [imgs[i] for imgs in per_seed_imgs]
+            row_batch = torch.stack(row_tensors, dim=0)
+            save_image(
+                row_batch,
+                os.path.join(samples_output_dir, f"{fid}_consistency.png"),
+                nrow=len(row_tensors),
+            )
+            all_rows.append(row_batch)
+        full_consistency = torch.cat(all_rows, dim=0)
+        save_image(
+            full_consistency,
+            os.path.join(samples_output_dir, "consistency_grid.png"),
+            nrow=1 + len(per_seed_imgs),
+        )
+
+
+def calculate_is_for_best_model(trial, config_path: str):
     config = load_config(config_path)
     for k, v in trial.params.items():
         if k in config["training"]:
@@ -99,72 +280,92 @@ def calculate_is_for_best_model(trial, config_path):
             config["model"][k] = v
 
     data_cfg = config.get("data", {})
-    num_workers = int(config.get("hardware", {}).get("dataloader_num_workers", 4))
+    hw_cfg = config.get("hardware", {})
+    train_cfg = config.get("training", {})
+    num_workers = int(hw_cfg.get("dataloader_num_workers", 4))
+    data_dir = data_cfg.get("data_dir", "dataset")
+    target_res = int(data_cfg.get("rgb_target_resolution", 512))
+    proj_params = _get_proj_params(data_cfg)
+    eval_chunk_size = int(train_cfg.get("eval_chunk_size", 8))
+    is_batch_size = int(train_cfg.get("is_batch_size", 8))
 
+    output_root = config["model"].get("output_dir", "outputs")
     model_name = f"{config['model']['backbone']}_{config['model']['encoder']}"
-    best_path = os.path.join(
-        config["model"].get("output_dir", "outputs"),
-        model_name,
-        f"trial_{trial.number}",
-        "checkpoint-best",
+    best_path = os.path.join(output_root, model_name, f"trial_{trial.number}", "checkpoint-best")
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    weight_dtype = (
+        torch.bfloat16
+        if (device.type == "cuda" and hw_cfg.get("mixed_precision") == "bf16")
+        else torch.float32
     )
-    device = torch.device("cuda")
-    model = get_model(config["model"]["backbone"], config["model"]["encoder"], config).to(device)
+
+    model = get_model(config["model"]["backbone"], config["model"]["encoder"], config)
+    if device.type == "cuda" and weight_dtype != torch.float32:
+        model.cast_frozen_to(device, weight_dtype)
+    else:
+        model.cast_frozen_to(device, torch.float32)
+    cn_dtype = weight_dtype if (device.type == "cuda" and hw_cfg.get("bf16_weights", False)) else torch.float32
+    model.controlnet.to(device=device, dtype=cn_dtype)
+    model.physics_adapter.to(device=device, dtype=cn_dtype)
+
     ema_path = os.path.join(best_path, "ema_model.bin")
-    if os.path.exists(ema_path):
-        trainable_module = model.controlnet if hasattr(model, "controlnet") else model.unet
-        ema_model = EMAModel(
-            trainable_module.parameters(),
-            model_cls=type(trainable_module),
-            model_config=trainable_module.config,
-        )
+    if os.path.isfile(ema_path):
+        ema_model = FlexibleEMAModel(model.get_trainable_parameters(), on_cpu=True)
         ema_model.load_state_dict(torch.load(ema_path, map_location="cpu"))
-        ema_model.to(device)
-        ema_model.copy_to(trainable_module.parameters())
+        ema_model.copy_to(model.get_trainable_parameters())
 
     model.eval()
-    val_dataset = RadarCameraDataset(
-        data_dir="dataset",
-        num_points=data_cfg.get("rpc_num_points", 4096),
-        target_res=data_cfg.get("rgb_target_resolution", 512),
-        split="val",
-        indices_path=data_cfg.get("val_idx_path"),
-        raw_width=data_cfg.get("rgb_raw_width", 2560),
-        raw_height=data_cfg.get("rgb_raw_height", 720),
-    )
-    val_dataloader = DataLoader(val_dataset, batch_size=4, shuffle=False, num_workers=num_workers)
 
-    # Also generate final visual validation images on dataset/samples
-    samples_dir = os.path.join("dataset", "samples")
-    if os.path.exists(samples_dir):
-        sample_files = sorted([f for f in os.listdir(samples_dir) if f.endswith(".npy")])[:8]
-        if len(sample_files) > 0:
-            calib_params = {
-                "rgb_raw_width": data_cfg.get("rgb_raw_width", 2560),
-                "rgb_raw_height": data_cfg.get("rgb_raw_height", 720),
-            }
-            sample_conds = []
-            for f in sample_files:
-                raw = np.load(os.path.join(samples_dir, f))
-                cond_t = radar_to_condition_tensor(
-                    raw,
-                    target_res=data_cfg.get("rgb_target_resolution", 512),
-                    num_points=data_cfg.get("rpc_num_points", 4096),
-                    calib_params=calib_params,
-                )
-                sample_conds.append(cond_t)
-            sample_conds = torch.stack(sample_conds).to(device)
-            with torch.inference_mode():
-                sample_imgs = torch.cat([model.generate(c) for c in torch.split(sample_conds, 4)], dim=0)
-            save_image(sample_imgs, os.path.join(best_path, "final_samples.png"), nrow=4)
+    # Refresh outputs/samples with final best model multi-seed consistency grids
+    sample_ids, sample_conds = load_sample_conditions(
+        samples_dir=os.path.join(data_dir, "samples"),
+        target_res=target_res,
+        proj_params=proj_params,
+        max_samples=8,
+    )
+    if len(sample_ids) > 0:
+        generate_and_save_eval_samples(
+            model=model,
+            sample_ids=sample_ids,
+            sample_conds=sample_conds,
+            samples_output_dir=os.path.join(output_root, "samples"),
+            trial_output_dir=best_path,
+            global_step=0,
+            num_inference_steps=int(train_cfg.get("num_inference_steps", 25)),
+            chunk_size=eval_chunk_size,
+            consistency_seeds=train_cfg.get("consistency_seeds", [42, 123, 777]),
+            save_consistency=True,
+        )
+
+    val_dataset = RadarCameraDataset(
+        data_dir=data_dir,
+        target_res=target_res,
+        split="val",
+        holdout_sequences=data_cfg.get("holdout_sequences"),
+        cache_dir=data_cfg.get("cache_dir"),
+        proj_params=proj_params,
+    )
+    dl_kwargs = {"num_workers": num_workers, "pin_memory": (device.type == "cuda")}
+    if num_workers > 0:
+        dl_kwargs["prefetch_factor"] = int(hw_cfg.get("prefetch_factor", 4))
+    val_dataloader = DataLoader(val_dataset, batch_size=is_batch_size, shuffle=False, **dl_kwargs)
 
     fake_images = []
-    num_is = config["training"].get("is_sample_count", 1000)
+    num_is = int(config["training"].get("is_sample_count", 500))
+    num_steps = int(config["training"].get("num_inference_steps", 25))
     with torch.inference_mode():
-        for i, batch in enumerate(tqdm(val_dataloader, desc="IS Generation")):
-            if i * 4 >= num_is:
+        collected = 0
+        for batch in tqdm(val_dataloader, desc="IS Generation"):
+            if collected >= num_is:
                 break
-            fake_images.append(model.generate(batch["radar_condition"].to(device)).cpu())
+            imgs = model.generate(
+                batch["radar_condition"].to(device),
+                num_inference_steps=num_steps,
+                use_ddim=True,
+            ).cpu()
+            fake_images.append(imgs)
+            collected += imgs.shape[0]
 
     features = get_inception_features(torch.cat(fake_images, dim=0), device, num_samples=num_is)
     return calculate_is(features)
@@ -178,212 +379,380 @@ def sanitize_config(config, prefix=""):
             sanitized.update(sanitize_config(v, prefix=f"{key}/"))
         elif isinstance(v, (int, float, str, bool)):
             sanitized[key] = v
-        elif isinstance(v, (list, tuple)):
-            sanitized[key] = str(v)
         else:
             sanitized[key] = str(v)
     return sanitized
 
 
 def train(config_path: str = None, config_override: dict = None, trial=None):
-    config = load_config(config_path)
+    config = copy.deepcopy(load_config(config_path))
     if config_override:
-        for k, v in config_override.items():
-            if isinstance(v, dict) and k in config:
-                config[k].update(v)
-            else:
-                config[k] = v
+        deep_update(config, config_override)
 
-    output_dir = config["model"].get("output_dir", "outputs")
+    output_root = config["model"].get("output_dir", "outputs")
+    samples_output_dir = os.path.join(output_root, "samples")
     model_name = f"{config['model']['backbone']}_{config['model']['encoder']}"
-    output_dir = os.path.join(output_dir, model_name)
+    output_dir = os.path.join(output_root, model_name)
     if trial is not None:
         output_dir = os.path.join(output_dir, f"trial_{trial.number}")
 
-    project_config = ProjectConfiguration(project_dir=output_dir, logging_dir=os.path.join(output_dir, "logs"))
-    accelerator = Accelerator(
-        mixed_precision=config["hardware"]["mixed_precision"],
-        gradient_accumulation_steps=config["training"].get("gradient_accumulation_steps", 1),
-        kwargs_handlers=[DistributedDataParallelKwargs(find_unused_parameters=True)],
-        log_with="tensorboard",
-        project_config=project_config,
+    hw_cfg = config.get("hardware", {})
+    train_cfg = config.get("training", {})
+    data_cfg = config.get("data", {})
+
+    mixed_precision = hw_cfg.get("mixed_precision", "bf16")
+    if not torch.cuda.is_available():
+        mixed_precision = "no"
+
+    project_config = ProjectConfiguration(
+        project_dir=output_dir, logging_dir=os.path.join(output_dir, "logs")
     )
+    is_distributed = int(os.environ.get("WORLD_SIZE", "1")) > 1
+    acc_kwargs = {
+        "mixed_precision": mixed_precision,
+        "gradient_accumulation_steps": int(train_cfg.get("gradient_accumulation_steps", 1)),
+        "log_with": "tensorboard",
+        "project_config": project_config,
+    }
+    if is_distributed:
+        acc_kwargs["kwargs_handlers"] = [DistributedDataParallelKwargs(find_unused_parameters=True)]
+    accelerator = Accelerator(**acc_kwargs)
 
     if accelerator.is_main_process:
         os.makedirs(output_dir, exist_ok=True)
-        accelerator.init_trackers("diffusion_4dr_hpo" if trial else "diffusion_4dr", config=sanitize_config(config))
+        os.makedirs(samples_output_dir, exist_ok=True)
+        accelerator.init_trackers(
+            "diffusion_4dr_hpo" if trial else "diffusion_4dr",
+            config=sanitize_config(config),
+        )
 
-    data_cfg = config.get("data", {})
-    num_workers = int(config.get("hardware", {}).get("dataloader_num_workers", 4))
+    num_workers = int(hw_cfg.get("dataloader_num_workers", 4))
+    prefetch_factor = int(hw_cfg.get("prefetch_factor", 4))
+    data_dir = data_cfg.get("data_dir", "dataset")
+    target_res = int(data_cfg.get("rgb_target_resolution", 512))
+    proj_params = _get_proj_params(data_cfg)
+
+    train_ids, val_ids, _ = build_tj4d_splits(
+        data_dir=data_dir,
+        holdout_sequences=data_cfg.get("holdout_sequences"),
+        splits_output_dir=data_cfg.get("splits_dir"),
+        include_unlabeled_train_frames=bool(data_cfg.get("include_unlabeled_train_frames", False)),
+    )
 
     train_dataset = RadarCameraDataset(
-        data_dir="dataset",
-        num_points=data_cfg.get("rpc_num_points", 4096),
-        target_res=data_cfg.get("rgb_target_resolution", 512),
+        data_dir=data_dir,
+        target_res=target_res,
         split="train",
-        indices_path=data_cfg.get("train_idx_path"),
-        raw_width=data_cfg.get("rgb_raw_width", 2560),
-        raw_height=data_cfg.get("rgb_raw_height", 720),
+        holdout_sequences=data_cfg.get("holdout_sequences"),
+        cache_dir=data_cfg.get("cache_dir"),
+        proj_params=proj_params,
+        frame_ids=train_ids,
+        max_samples=train_cfg.get("max_train_samples"),
     )
     val_dataset = RadarCameraDataset(
-        data_dir="dataset",
-        num_points=data_cfg.get("rpc_num_points", 4096),
-        target_res=data_cfg.get("rgb_target_resolution", 512),
+        data_dir=data_dir,
+        target_res=target_res,
         split="val",
-        indices_path=data_cfg.get("val_idx_path"),
-        raw_width=data_cfg.get("rgb_raw_width", 2560),
-        raw_height=data_cfg.get("rgb_raw_height", 720),
+        holdout_sequences=data_cfg.get("holdout_sequences"),
+        cache_dir=data_cfg.get("cache_dir"),
+        proj_params=proj_params,
+        frame_ids=val_ids,
+        max_samples=train_cfg.get("max_val_samples"),
     )
 
-    micro_bs = config["training"].get("micro_batch_size", 1)
+    micro_bs = int(train_cfg.get("micro_batch_size", 1))
+    grad_accum = int(train_cfg.get("gradient_accumulation_steps", 1))
+
+    dl_common = {
+        "num_workers": num_workers,
+        "pin_memory": (accelerator.device.type == "cuda"),
+        "persistent_workers": (num_workers > 0),
+    }
+    if num_workers > 0:
+        dl_common["prefetch_factor"] = prefetch_factor
+
     train_dataloader = DataLoader(
         train_dataset,
         batch_size=micro_bs,
         shuffle=True,
-        num_workers=num_workers,
-        pin_memory=(accelerator.device.type == "cuda"),
+        **dl_common,
     )
     val_dataloader = DataLoader(
         val_dataset,
         batch_size=micro_bs,
         shuffle=False,
-        num_workers=num_workers,
-        pin_memory=(accelerator.device.type == "cuda"),
+        **dl_common,
     )
 
-    model = get_model(config["model"]["backbone"], config["model"]["encoder"], config).to(accelerator.device)
+    # Determine step budget (supports both max_train_steps and max_epochs)
+    steps_per_epoch = max(1, (len(train_dataloader) + grad_accum - 1) // grad_accum)
+    max_epochs = train_cfg.get("max_epochs")
+    max_train_steps = int(train_cfg.get("max_train_steps", 7000))
+    if max_epochs is not None:
+        epoch_steps = max(1, int(max_epochs) * steps_per_epoch)
+        max_train_steps = min(max_train_steps, epoch_steps)
+
+    logger.info(
+        f"Training setup: device={accelerator.device}, mixed_precision={mixed_precision}, "
+        f"train_samples={len(train_dataset)}, val_samples={len(val_dataset)}, "
+        f"micro_bs={micro_bs}, grad_accum={grad_accum}, steps_per_epoch={steps_per_epoch}, "
+        f"max_train_steps={max_train_steps}"
+    )
+
+    model = get_model(config["model"]["backbone"], config["model"]["encoder"], config)
     trainable_module = model.controlnet if hasattr(model, "controlnet") else model.unet
 
-    if config["hardware"].get("gradient_checkpointing"):
-        trainable_module.enable_gradient_checkpointing()
-    if config["hardware"].get("enable_sdpa"):
+    # Cast weights directly to target dtype BEFORE moving to GPU to prevent fp32 VRAM spikes
+    use_bf16_weights = bool(hw_cfg.get("bf16_weights", False)) and accelerator.device.type == "cuda" and mixed_precision == "bf16"
+    if use_bf16_weights:
+        model.to(device=accelerator.device, dtype=torch.bfloat16)
+    else:
+        if accelerator.device.type == "cuda" and mixed_precision == "bf16":
+            model.cast_frozen_to(accelerator.device, torch.bfloat16)
+        elif accelerator.device.type == "cuda" and mixed_precision == "fp16":
+            model.cast_frozen_to(accelerator.device, torch.float16)
+        else:
+            model.cast_frozen_to(accelerator.device, torch.float32)
+        model.controlnet.to(device=accelerator.device, dtype=torch.float32)
+        model.physics_adapter.to(device=accelerator.device, dtype=torch.float32)
+
+    if hw_cfg.get("gradient_checkpointing", False):
+        if hasattr(trainable_module, "enable_gradient_checkpointing"):
+            trainable_module.enable_gradient_checkpointing()
+        if hasattr(model, "unet") and hasattr(model.unet, "enable_gradient_checkpointing"):
+            model.unet.enable_gradient_checkpointing()
+
+    if hw_cfg.get("enable_sdpa", True):
         from diffusers.models.attention_processor import AttnProcessor2_0
         if hasattr(model, "unet") and hasattr(model.unet, "set_attn_processor"):
             model.unet.set_attn_processor(AttnProcessor2_0())
         if hasattr(trainable_module, "set_attn_processor"):
             trainable_module.set_attn_processor(AttnProcessor2_0())
 
-    use_8bit = config["hardware"].get("use_8bit_adam") and accelerator.device.type == "cuda" and _BNB_AVAILABLE
-    optim_cls = bnb.optim.AdamW8bit if use_8bit else torch.optim.AdamW
-    optimizer = optim_cls(
-        model.get_trainable_parameters(),
-        lr=float(config["training"].get("learning_rate", 2e-5)),
-        weight_decay=float(config["training"].get("weight_decay", 1e-2)),
-    )
-
-    lr_scheduler = get_scheduler(
-        config["training"].get("lr_scheduler", "cosine_with_warmup"),
-        optimizer=optimizer,
-        num_warmup_steps=config["training"].get("warmup_steps", 500)
-        * config["training"].get("gradient_accumulation_steps", 1),
-        num_training_steps=config["training"]["max_train_steps"]
-        * config["training"].get("gradient_accumulation_steps", 1),
-    )
-
-    ema_model = EMAModel(
-        trainable_module.parameters(),
-        model_cls=type(trainable_module),
-        model_config=trainable_module.config,
-    )
-    model, optimizer, train_dataloader, val_dataloader, lr_scheduler = accelerator.prepare(
-        model, optimizer, train_dataloader, val_dataloader, lr_scheduler
-    )
-    ema_model.to(accelerator.device)
-
-    # Load fixed validation samples from dataset/samples for periodic visual validation
-    fixed_sample_batch = []
-    samples_dir = os.path.join("dataset", "samples")
-    if os.path.exists(samples_dir):
-        calib_params = {
-            "rgb_raw_width": data_cfg.get("rgb_raw_width", 2560),
-            "rgb_raw_height": data_cfg.get("rgb_raw_height", 720),
-        }
-        sample_files = sorted([f for f in os.listdir(samples_dir) if f.endswith(".npy")])[:8]
-        for f in sample_files:
-            raw = np.load(os.path.join(samples_dir, f))
-            cond_tensor = radar_to_condition_tensor(
-                raw,
-                target_res=data_cfg.get("rgb_target_resolution", 512),
-                num_points=data_cfg.get("rpc_num_points", 4096),
-                calib_params=calib_params,
+    use_8bit = hw_cfg.get("use_8bit_adam", False) and accelerator.device.type == "cuda" and _BNB_AVAILABLE
+    lr_val = float(train_cfg.get("learning_rate", 2e-5))
+    wd_val = float(train_cfg.get("weight_decay", 1e-2))
+    if use_8bit:
+        optimizer = bnb.optim.AdamW8bit(
+            model.get_trainable_parameters(),
+            lr=lr_val,
+            weight_decay=wd_val,
+        )
+    else:
+        use_fused = bool(hw_cfg.get("fused_adamw", True)) and accelerator.device.type == "cuda"
+        try:
+            optimizer = torch.optim.AdamW(
+                model.get_trainable_parameters(),
+                lr=lr_val,
+                weight_decay=wd_val,
+                fused=use_fused,
             )
-            fixed_sample_batch.append(cond_tensor)
-        if len(fixed_sample_batch) > 0:
-            fixed_sample_batch = torch.stack(fixed_sample_batch).to(accelerator.device)
+        except (TypeError, RuntimeError):
+            optimizer = torch.optim.AdamW(
+                model.get_trainable_parameters(),
+                lr=lr_val,
+                weight_decay=wd_val,
+            )
 
-    global_step, best_val_loss, val_loss, last_checkpoint_path = 0, float("inf"), float("inf"), None
-    progress_bar = tqdm(total=config["training"]["max_train_steps"], disable=not accelerator.is_local_main_process)
+    warmup_steps = min(int(train_cfg.get("warmup_steps", 200)), max(1, max_train_steps // 4))
+    sched_name = str(train_cfg.get("lr_scheduler", "cosine"))
+    if sched_name == "cosine_with_warmup":
+        sched_name = "cosine"
+    lr_scheduler = get_scheduler(
+        sched_name,
+        optimizer=optimizer,
+        num_warmup_steps=warmup_steps,
+        num_training_steps=max_train_steps,
+    )
+
+    ema_on_cpu = bool(hw_cfg.get("ema_on_cpu", False))
+    ema_model = FlexibleEMAModel(
+        model.get_trainable_parameters(),
+        decay=float(train_cfg.get("ema_decay", 0.999)),
+        on_cpu=ema_on_cpu,
+    )
+
+    model, optimizer, train_dataloader, val_dataloader = accelerator.prepare(
+        model, optimizer, train_dataloader, val_dataloader
+    )
+
+    # Load 8 isolated evaluation RPC samples from dataset/samples (never in train/val)
+    sample_ids, fixed_sample_conds = load_sample_conditions(
+        samples_dir=os.path.join(data_dir, "samples"),
+        target_res=target_res,
+        proj_params=proj_params,
+        max_samples=8,
+    )
+    if accelerator.is_main_process and len(sample_ids) > 0:
+        save_image(fixed_sample_conds, os.path.join(samples_output_dir, "conditions_grid.png"), nrow=4)
+        logger.info(f"Loaded {len(sample_ids)} isolated evaluation RPC samples: {sample_ids}")
+
+    val_freq = int(train_cfg.get("val_loss_frequency", 250))
+    max_val_batches = train_cfg.get("max_val_batches")
+    eval_chunk_size = int(train_cfg.get("eval_chunk_size", 8))
+    empty_cache_on_val = bool(hw_cfg.get("empty_cache_on_val", False))
+    num_inference_steps = int(train_cfg.get("num_inference_steps", 25))
+    consistency_seeds = train_cfg.get("consistency_seeds", [42, 123, 777])
+    log_freq = max(1, min(10, val_freq // 2))
+
+    global_step = 0
+    best_val_loss = float("inf")
+    val_loss = float("inf")
+    epoch_idx = 0
+
+    def _run_validation(is_final: bool = False) -> float:
+        nonlocal best_val_loss
+        model.eval()
+        unwrapped = accelerator.unwrap_model(model)
+        trainable_params = unwrapped.get_trainable_parameters()
+
+        if empty_cache_on_val and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        with ema_scope(ema_model, trainable_params), torch.inference_mode(), accelerator.autocast():
+            # Deterministic RNG scope for low-variance apples-to-apples val_loss across steps
+            fork_devices = [accelerator.device] if accelerator.device.type == "cuda" else []
+            with torch.random.fork_rng(devices=fork_devices):
+                torch.manual_seed(2026)
+                if torch.cuda.is_available():
+                    torch.cuda.manual_seed_all(2026)
+                val_loss_gpu = torch.zeros((), device=accelerator.device, dtype=torch.float32)
+                val_count = 0
+                for v_idx, v_batch in enumerate(val_dataloader):
+                    if max_val_batches is not None and v_idx >= int(max_val_batches):
+                        break
+                    val_loss_gpu += unwrapped(v_batch["pixel_values"], v_batch["radar_condition"])["loss"].detach().float()
+                    val_count += 1
+                cur_val_loss = float((val_loss_gpu / max(val_count, 1)).item())
+
+            if accelerator.is_main_process:
+                logger.info(f"[Step {global_step}/{max_train_steps}] val_loss={cur_val_loss:.5f}")
+                accelerator.log({"val_loss": cur_val_loss}, step=global_step)
+
+                if len(sample_ids) > 0 and (global_step > 0 or is_final):
+                    generate_and_save_eval_samples(
+                        model=unwrapped,
+                        sample_ids=sample_ids,
+                        sample_conds=fixed_sample_conds,
+                        samples_output_dir=samples_output_dir,
+                        trial_output_dir=output_dir,
+                        global_step=global_step,
+                        num_inference_steps=num_inference_steps,
+                        chunk_size=eval_chunk_size,
+                        consistency_seeds=consistency_seeds,
+                        save_consistency=is_final,
+                    )
+
+            if global_step > 0 and cur_val_loss < best_val_loss:
+                best_val_loss = cur_val_loss
+                b_path = os.path.join(output_dir, "checkpoint-best")
+                if accelerator.is_main_process:
+                    os.makedirs(b_path, exist_ok=True)
+                    unwrapped.controlnet.save_pretrained(os.path.join(b_path, "controlnet"))
+                    torch.save(
+                        unwrapped.physics_adapter.state_dict(),
+                        os.path.join(b_path, "physics_adapter.pt"),
+                    )
+                    torch.save(ema_model.state_dict(), os.path.join(b_path, "ema_model.bin"))
+                    logger.info(f"Saved new best checkpoint (val_loss={best_val_loss:.5f}) -> '{b_path}'")
+
+        if empty_cache_on_val and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        model.train()
+        return cur_val_loss
+
+    progress_bar = tqdm(
+        total=max_train_steps,
+        desc="Training ControlNet (TJ4DRadSet)",
+        disable=not accelerator.is_local_main_process,
+    )
 
     try:
-        while global_step < config["training"]["max_train_steps"]:
+        # Optional step-0 baseline validation loss to verify monotonic improvement during training
+        if train_cfg.get("eval_step_zero", False):
+            _run_validation(is_final=False)
+
+        model.train()
+        log_loss_gpu = torch.zeros((), device=accelerator.device, dtype=torch.float32)
+        log_loss_count = 0
+
+        while global_step < max_train_steps:
+            epoch_idx += 1
+            epoch_loss_gpu = torch.zeros((), device=accelerator.device, dtype=torch.float32)
+            epoch_loss_count = 0
+
             for batch in train_dataloader:
-                model.train()
                 with accelerator.accumulate(model):
                     loss = model(batch["pixel_values"], batch["radar_condition"])["loss"]
                     accelerator.backward(loss)
                     if accelerator.sync_gradients:
                         accelerator.clip_grad_norm_(model.parameters(), 1.0)
                     optimizer.step()
-                    lr_scheduler.step()
-                    optimizer.zero_grad()
+                    optimizer.zero_grad(set_to_none=True)
+
+                # Accumulate loss on GPU without per-micro-step CPU-GPU sync bubbles
+                detached_loss = loss.detach().float()
+                log_loss_gpu += detached_loss
+                log_loss_count += 1
+                epoch_loss_gpu += detached_loss
+                epoch_loss_count += 1
 
                 if accelerator.sync_gradients:
+                    lr_scheduler.step()
                     unwrapped = accelerator.unwrap_model(model)
-                    target_mod = unwrapped.controlnet if hasattr(unwrapped, "controlnet") else unwrapped.unet
-                    ema_model.step(target_mod.parameters())
-                    progress_bar.update(1)
+                    ema_model.step(unwrapped.get_trainable_parameters())
                     global_step += 1
+                    progress_bar.update(1)
 
-                    if global_step % config["training"].get("val_loss_frequency", 250) == 0:
-                        model.eval()
-                        with ema_scope(ema_model, target_mod.parameters()), torch.inference_mode(), accelerator.autocast():
-                            val_loss = sum(
-                                model(b["pixel_values"], b["radar_condition"])["loss"].item()
-                                for b in val_dataloader
-                            ) / len(val_dataloader)
-                            if len(fixed_sample_batch) > 0:
-                                imgs = torch.cat(
-                                    [
-                                        unwrapped.generate(c)
-                                        for c in torch.split(
-                                            fixed_sample_batch, config["training"].get("micro_batch_size", 4)
-                                        )
-                                    ],
-                                    dim=0,
-                                )
+                    if accelerator.is_main_process and (global_step % log_freq == 0 or global_step == 1):
+                        avg_loss = float((log_loss_gpu / max(log_loss_count, 1)).item())
+                        log_loss_gpu.zero_()
+                        log_loss_count = 0
+                        cur_lr = float(lr_scheduler.get_last_lr()[0])
+                        progress_bar.set_postfix(loss=f"{avg_loss:.4f}", lr=f"{cur_lr:.2e}")
+                        accelerator.log({"train_loss": avg_loss, "lr": cur_lr}, step=global_step)
+                        if global_step == 1 or global_step % max(log_freq * 2, 10) == 0:
+                            vram_mb = (
+                                torch.cuda.max_memory_allocated() / (1024 ** 2)
+                                if torch.cuda.is_available()
+                                else 0.0
+                            )
+                            logger.info(
+                                f"[Epoch {epoch_idx} | Step {global_step}/{max_train_steps}] "
+                                f"train_loss={avg_loss:.5f}, lr={cur_lr:.2e}, peak_vram={vram_mb:.0f} MB"
+                            )
+
+                    if global_step % val_freq == 0 and global_step < max_train_steps:
+                        val_loss = _run_validation(is_final=False)
+                        if trial is not None:
+                            trial.report(float(val_loss), global_step)
+                            if trial.should_prune():
                                 if accelerator.is_main_process:
-                                    save_image(imgs, os.path.join(output_dir, f"sample_{global_step}.png"), nrow=4)
-                                    accelerator.log({"val_loss": val_loss}, step=global_step)
+                                    accelerator.end_training()
+                                    shutil.rmtree(output_dir, ignore_errors=True)
+                                raise optuna.exceptions.TrialPruned()
 
-                            if val_loss < best_val_loss:
-                                best_val_loss = val_loss
-                                ckpt_path = os.path.join(output_dir, f"checkpoint-{global_step}")
-                                accelerator.save_state(ckpt_path)
-                                if accelerator.is_main_process:
-                                    torch.save(ema_model.state_dict(), os.path.join(ckpt_path, "ema_model.bin"))
-                                    b_path = os.path.join(output_dir, "checkpoint-best")
-                                    if os.path.exists(b_path):
-                                        shutil.rmtree(b_path)
-                                    shutil.copytree(ckpt_path, b_path)
-                                    if (
-                                        last_checkpoint_path
-                                        and os.path.exists(last_checkpoint_path)
-                                        and "best" not in last_checkpoint_path
-                                    ):
-                                        shutil.rmtree(last_checkpoint_path)
-                                    last_checkpoint_path = ckpt_path
-
-                            if trial:
-                                trial.report(float(val_loss), global_step)
-                                if trial.should_prune():
-                                    if accelerator.is_main_process:
-                                        accelerator.end_training()
-                                        shutil.rmtree(output_dir, ignore_errors=True)
-                                    raise optuna.exceptions.TrialPruned()
-
-                if global_step >= config["training"]["max_train_steps"]:
+                if global_step >= max_train_steps:
                     break
+
+            if accelerator.is_main_process and epoch_loss_count > 0:
+                mean_ep_loss = float((epoch_loss_gpu / epoch_loss_count).item())
+                logger.info(
+                    f"[Epoch {epoch_idx} complete] mean_train_loss={mean_ep_loss:.5f} "
+                    f"(global_step={global_step}/{max_train_steps})"
+                )
+
+        # Always run final validation + multi-seed consistency generation into outputs/samples
+        val_loss = _run_validation(is_final=True)
+        if trial is not None:
+            trial.report(float(val_loss), global_step)
+
     finally:
+        progress_bar.close()
         if accelerator.is_main_process:
             accelerator.end_training()
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
     return best_val_loss

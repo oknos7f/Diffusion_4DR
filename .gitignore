@@ -1,13 +1,15 @@
-.cache
-*.log
 .env
 .venv
-__pycache__
-*.pyc
 .idea
+.cache
+__pycache__
 dataset
 outputs
+cache
 
+*.log
+*.pyc
+*.db
 *.npy
 *.png
 *.zip
