@@ -1,60 +1,77 @@
 # ==============================================================================
-# Default Profile: NVIDIA RTX 4080 SUPER (16 GB VRAM) — Full HPO & Training
+# Default Profile: NVIDIA RTX 4080 SUPER (16 GB VRAM) — Phase 3 Upgraded Pipeline
+# (M1 Dual-Path 3D+2D Conditioning + M3 ControlNet++ Depth/Perceptual Cycle Loss)
 # For local RTX 4050 (6 GB VRAM) E2E / Smoke Test, run with `--local`.
 # ==============================================================================
 
 hpo:
   n_trials: 10
   n_startup_trials: 3
-  n_warmup_steps: 1000        # Prune unpromising trials after 1000 steps (4 validation intervals)
+  n_warmup_steps: 2500        # S6: Above ControlNet Sudden Convergence window
   study_name: "tj4d_ldm_controlnet_hpo"
   storage_url: "sqlite:///hpo_experiment.db"
 
   search_space:
-    learning_rate: [0.00001, 0.0001]    # 1e-5 ~ 1e-4 (log-scale)
-    micro_batch_size: [2, 4]            # High Tensor Core utilization on 16GB VRAM (RTX 4080 SUPER)
+    learning_rate: [0.00001, 0.0002]    # S6: Expanded 1e-5 ~ 2e-4 (log-scale)
+    micro_batch_size: [2, 4]            # High Tensor Core utilization on 16GB VRAM (512x384 fits bs=4 easily)
     batch_size: [4, 8, 16]
-    weight_decay: [0.0001, 0.05]        # 1e-4 ~ 5e-2 (log-scale)
-    warmup_steps: [100, 500]
+    weight_decay: [0.0001, 0.05]
+    warmup_steps: [150, 500]
     lr_scheduler: ["cosine", "constant_with_warmup"]
 
 hardware:
   device: "cuda"
   mixed_precision: "bf16"
-  bf16_weights: false            # Frozen VAE/UNet in bf16; Trainable ControlNet/Adapter in fp32 master weights
-  gradient_checkpointing: false  # Disabled on 16GB VRAM for max training throughput (~30% faster)
+  bf16_weights: false            # Frozen VAE/UNet in bf16; Trainable ControlNet/Adapter/Global3D/DomainTokens in fp32
+  gradient_checkpointing: false  # Full ControlNet+UNet ckpt disabled on 16GB VRAM
+  unet_gradient_checkpointing: true  # Phase 3 M3: Checkpoint frozen U-Net only (Peak VRAM 13.99 GB on 16GB)
   vae_slicing: false             # Batched VAE encode/decode on 16GB VRAM
   ema_on_cpu: false              # Fast GPU EMA updates
-  use_8bit_adam: false           # Native fused fp32 AdamW (higher precision & throughput than 8-bit)
+  use_8bit_adam: false           # Native fused fp32 AdamW
   fused_adamw: true              # PyTorch fused CUDA AdamW kernel
-  enable_sdpa: true              # PyTorch 2.x Scaled Dot-Product Attention (FlashAttention)
-  empty_cache_on_val: false      # Avoid unnecessary CUDA allocator flushes on 16GB VRAM
+  enable_sdpa: true              # PyTorch 2.x Scaled Dot-Product Attention
+  empty_cache_on_val: true       # Prevents transient VRAM spikes during validation decoding
   dataloader_num_workers: 4
   prefetch_factor: 4
-  precache_num_workers: 8        # Parallel 2D condition map pre-processing threads
+  precache_num_workers: 8
 
 training:
-  max_train_steps: 7000
-  val_loss_frequency: 250        # Synchronized with Optuna pruner evaluation interval
-  max_val_batches: 120           # Cap per-interval val batches for fast evaluation (set null for full val)
-  eval_chunk_size: 8             # Generate all 8 evaluation samples in a single batched pass on 16GB VRAM
-  is_batch_size: 8               # Batched IS generation on 16GB VRAM
-  num_inference_steps: 25        # DDIM sampling steps for visual validation
-  consistency_seeds: [42, 123, 777]  # Multi-seed seeds for same-RPC spatial consistency verification
+  max_train_steps: 12000         # S6: Expanded full training budget (~16.8 epochs at bs=8)
+  val_loss_frequency: 500
+  max_val_batches: 120
+  eval_chunk_size: 4
+  is_batch_size: 8
+  num_inference_steps: 15
+  scheduler_type: "dpm_solver"   # M4: DPM-Solver++ 2M Karras (1.7x faster & superior FD-DINOv2/FID/CMMD)
+  guidance_scale: 2.5            # S5 Control-CFG guidance scale
+  cfg_rescale: 0.7               # S5 CFG Rescale factor (Lin et al., WACV 2024)
+  min_snr_gamma: 5.0             # S5 Min-SNR-gamma loss weighting (ICCV 2023)
+  offset_noise_strength: 0.05    # S5 Offset Noise for dark/glare dynamic range
+  cond_drop_prob: 0.12           # S5 Condition dropout probability for Control-CFG
+  spatial_loss_lambda: 1.0       # S5 Radar-aware + Dynamic-aware spatial MSE loss weighting
+  domain_prompt_lr_mult: 5.0     # S4/Phase2: 5x LR multiplier for 16 zero-init domain tokens
+  global_3d_lr_mult: 2.5         # Phase 3 M1: 2.5x LR multiplier for Global3DRadarEncoder
+  use_cycle_loss: true           # Phase 3 M3: ControlNet++ Depth-Anything-V2 + VGG16 Cycle-Consistency Aux Loss
+  cycle_t_thresh: 250            # Applied only at low-noise timesteps t <= 250
+  cycle_depth_weight: 0.04       # Dense + Direct Radar-Anchored Depth Consistency weight
+  cycle_percep_weight: 0.04      # Multi-scale VGG16 Perceptual Structure weight
+  cycle_max_samples: 1           # Max 1 low-noise sample per micro-batch (Peak VRAM 13.99 GB)
+  cycle_warmup_steps: 1000       # Linear warmup over first 1,000 steps
+  consistency_seeds: [42, 123, 777]
   lr_scheduler: "cosine"
-  is_sample_count: 500           # Sample count for final best model Inception Score
+  is_sample_count: 500
 
 # Local profile applied automatically when running with `--local` (RTX 4050 6GB E2E / Smoke Test only)
 local_profile:
   hardware:
-    bf16_weights: true             # Keep weights in bf16 to stay under 5.2GB VRAM (prevents Windows WDDM spilling)
-    gradient_checkpointing: true   # Required on 6GB VRAM
-    vae_slicing: true              # Lowers peak VAE decode/encode memory on 6GB VRAM
-    ema_on_cpu: false              # GPU bf16 EMA (~720MB VRAM, ~0.01s/step)
-    use_8bit_adam: true            # bitsandbytes 8-bit AdamW saves ~2.1GB VRAM on 6GB GPU
+    bf16_weights: true
+    gradient_checkpointing: true
+    vae_slicing: true
+    ema_on_cpu: false
+    use_8bit_adam: true
     fused_adamw: false
     empty_cache_on_val: true
-    dataloader_num_workers: 0      # Avoids ~15s Windows multiprocessing spawn overhead in fast local smoke test
+    dataloader_num_workers: 0
     prefetch_factor: 2
     precache_num_workers: 4
   training:
@@ -81,18 +98,33 @@ data:
   rgb_raw_width: 1280
   rgb_raw_height: 960
   rgb_target_resolution: 512
-  holdout_sequences: ["05", "37"]        # Entire scenes isolated to dataset/samples (zero data leakage)
-  include_unlabeled_train_frames: false  # Official ImageSets/train.txt (5,706) + val.txt minus holdout (1,669)
-  cache_dir: "cache/conditions_2d"       # Workspace-local cache (never modifies original dataset)
+  rgb_target_width: 512                      # S3: Exact 4:3 native aspect ratio (512x384, latent 64x48)
+  rgb_target_height: 384                     # Matches 1280x960 (scale = 0.4x, zero distortion, -25% VRAM)
+  holdout_sequences: ["05", "37"]            # Entire scenes isolated to dataset/samples (zero data leakage)
+  include_unlabeled_train_frames: true       # S6: Recover 11 valid object-less frames in train seqs 06 & 38 (5,717 total)
+  use_weighted_sampler: true                 # S6: Gently downweight stationary/redundant seqs (02,04,08,41,42,43)
+  stationary_weight: 0.45
+  duplicate_png_weight: 0.50
+  max_3d_points: 2048                        # Phase 3 M1: Wide-FOV (113-deg) 3D radar point budget
+  multiframe_k: 0                            # Phase 3 M2: 0=single-frame RPC-only (default), 3=streaming k=3 Doppler-ICP
+  cache_dir: "cache/conditions_s2_512x384"
   splits_dir: "outputs/splits"
+  augmentation:
+    enabled: true                            # S6: Radar physical perturbation preserving exact P2 pinhole intrinsics
+    crop_prob: 0.0                           # Disabled after Phase 2 ablation (preserves exact P2 horizon/hood geometry)
+    crop_scale_min: 0.85
+    radar_point_drop_max: 0.10
+    radar_power_jitter_db: 0.8
+    radar_vr_jitter: 0.15
   projection:
-    # Zero depth/SNR/multipath filtering: retain ALL forward camera-visible radar points
+    splatting_mode: "normalized_ego_float"   # S1+S2: Normalized Porter-Duff 8ch float + RANSAC V_abs & Dynamic_Prob
     depth_min_ref: 0.0
     depth_max_ref: 405.0
     power_knee_db: 22.0
     power_max_db: 38.0
     vr_knee: 12.0
     vr_max: 35.0
+    dynamic_sigma_v: 0.5
     radius_near: 4
     radius_mid: 3
     radius_far: 2
@@ -101,7 +133,13 @@ model:
   backbone: "sd15"
   encoder: "controlnet"
   model_id: "runwayml/stable-diffusion-v1-5"
-  unet_frozen: true
-  vae_frozen: true
-  conditioning_channels: 3
+  unet_frozen: true                          # Strict Frozen Base SD 1.5 U-Net (0 trainable params, NO LoRA)
+  vae_frozen: true                           # Strict Frozen VAE (0 trainable params)
+  conditioning_channels: 8                   # S1+S2: Direct 8ch lossless float input into ControlNet
+  use_learnable_domain_prompt: true          # S4: Learnable 16-token domain prompt residual (zero-init)
+  num_domain_tokens: 16
+  use_global_3d_encoder: true                # Phase 3 M1: Wide-FOV 113-deg BEV+Transformer 3D encoder (24 Cross-Attn tokens, zero-init)
+  global_3d_embed_dim: 384
+  global_3d_bev_size: 32
+  global_3d_num_global_tokens: 8
   output_dir: "outputs"

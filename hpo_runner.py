@@ -13,6 +13,7 @@ try:
 except ImportError:
     pass
 
+import numpy as np
 import optuna
 import torch
 import yaml
@@ -20,10 +21,13 @@ from PIL import Image
 from tqdm import tqdm
 
 from src.dataset import (
+    accumulate_multiframe_radar,
     build_tj4d_splits,
     load_kitti_calib,
     load_radar_point_cloud,
     project_radar_to_2d,
+    project_radar_to_multichannel,
+    resolve_target_hw,
     resolve_tj4d_paths,
 )
 from src.trainer import calculate_is_for_best_model, deep_update, train
@@ -63,10 +67,21 @@ def pre_process_conditions_2d(data_dir: str, config: dict, frame_ids=None) -> st
     proj_params["raw_width"] = data_cfg.get("rgb_raw_width", 1280)
     proj_params["raw_height"] = data_cfg.get("rgb_raw_height", 960)
     proj_params["target_res"] = target_res
+    if data_cfg.get("rgb_target_width") is not None:
+        proj_params["target_width"] = int(data_cfg["rgb_target_width"])
+    if data_cfg.get("rgb_target_height") is not None:
+        proj_params["target_height"] = int(data_cfg["rgb_target_height"])
 
-    missing = [fid for fid in frame_ids if not os.path.isfile(os.path.join(cache_dir, f"{fid}.png"))]
+    splatting_mode = str(proj_params.get("splatting_mode", "normalized_float"))
+    multiframe_k = int(data_cfg.get("multiframe_k", 0))
+    target_h, target_w = resolve_target_hw(target_res, proj_params)
+    ext = "png" if splatting_mode == "legacy" else "npz"
+
+    missing = [fid for fid in frame_ids if not os.path.isfile(os.path.join(cache_dir, f"{fid}.{ext}"))]
     if not missing:
-        logger.info(f"2D Radar condition cache ready: {len(frame_ids)} frames in '{cache_dir}'.")
+        logger.info(
+            f"2D Radar condition cache ready: {len(frame_ids)} frames ({target_w}x{target_h}, {splatting_mode}) in '{cache_dir}'."
+        )
         return cache_dir
 
     # Pre-load per-sequence calibrations upfront (read-only dict for thread safety)
@@ -78,19 +93,37 @@ def pre_process_conditions_2d(data_dir: str, config: dict, frame_ids=None) -> st
 
     max_workers = max(1, int(hw_cfg.get("precache_num_workers", 8)))
     logger.info(
-        f"Pre-processing {len(missing)} TJ4DRadSet 2D radar condition maps -> '{cache_dir}' "
-        f"(workers={max_workers})..."
+        f"Pre-processing {len(missing)} TJ4DRadSet radar condition maps ({target_w}x{target_h}, {splatting_mode}) "
+        f"-> '{cache_dir}' (workers={max_workers})..."
     )
 
     def _process_one(fid: str):
-        pts = load_radar_point_cloud(os.path.join(paths["velodyne_dir"], f"{fid}.bin"))
-        cond_map = project_radar_to_2d(
-            pts,
-            calib=calib_cache[fid[:2]],
-            target_res=target_res,
-            proj_params=proj_params,
-        )
-        Image.fromarray(cond_map).save(os.path.join(cache_dir, f"{fid}.png"))
+        if multiframe_k > 0:
+            pts, dt_norm = accumulate_multiframe_radar(fid, paths["velodyne_dir"], num_past_frames=multiframe_k)
+        else:
+            pts = load_radar_point_cloud(os.path.join(paths["velodyne_dir"], f"{fid}.bin"))
+            dt_norm = None
+        if splatting_mode == "legacy":
+            cond_map = project_radar_to_2d(
+                pts,
+                calib=calib_cache[fid[:2]],
+                target_res=target_res,
+                proj_params=proj_params,
+            )
+            Image.fromarray(cond_map).save(os.path.join(cache_dir, f"{fid}.png"))
+        else:
+            cond_float = project_radar_to_multichannel(
+                pts,
+                calib=calib_cache[fid[:2]],
+                target_res=target_res,
+                proj_params=proj_params,
+                dt_norm=dt_norm,
+            )
+            np.savez_compressed(
+                os.path.join(cache_dir, f"{fid}.npz"),
+                cond=cond_float.astype(np.float16),
+                multiframe_k=np.int32(multiframe_k),
+            )
 
     if max_workers == 1:
         for fid in tqdm(missing, desc="Pre-processing TJ4D 2D Radar Condition Maps"):
