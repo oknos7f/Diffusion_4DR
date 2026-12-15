@@ -1,18 +1,16 @@
 # Diffusion_4DR: 4D Imaging Radar-to-Camera Generation
 
-4D Imaging Radar Point Cloud(**RPC**)만을 입력으로 받아 기하학적으로 정합된 1인칭 단안 카메라 이미지(**CAM**)를 생성하는 Diffusion 기반 이미지 합성 프로젝트입니다.
+4D Imaging Radar Point Cloud만을 입력으로 받아 기하학적으로 고충실한 1인칭 단안 카메라 이미지를 생성하는 Diffusion 기반 이미지 합성 연구입니다.
 
 > **핵심 연구 원칙**
 > - **No LiDAR**: 학습·추론·평가 전 과정에서 LiDAR 점군 및 LiDAR 캘리브레이션 행렬을 일절 사용하지 않습니다.
 > - **RPC-Only Inference**: 추론 시 텍스트 프롬프트 없이 오직 4D Radar 점군(`*.bin`)과 4D Radar→Camera 보정 행렬(`*.txt`)만 입력으로 사용합니다.
-> - **Strict Frozen Base Model**: Base Stable Diffusion 1.5의 **VAE**와 **U-Net**은 100% 동결(`0 trainable params`) 상태를 유지하며, 외부 조건화 모듈과 ControlNet만 학습합니다.
-> - **4:3 Native Aspect Ratio (`512×384`)**: 원본 카메라(`1280×960`, 4:3)의 종횡비를 왜곡 없이 보존합니다.
-> - **Leak-Free Evaluation**: 시퀀스 단위 격리 원칙에 따라 Holdout(`seq 05`, `seq 37`)과 Validation(`9개 시퀀스`)을 Train과 완전히 분리합니다.
+> - **Strict Frozen Base Model**: Base Diffusion Model의 **VAE**와 **U-Net**은 동결(`0 trainable params`) 상태를 유지하며, 외부 조건화 모듈과 ControlNet만 학습합니다.
 
 ---
 
 ## 목차
-1. [용어 설명 (Glossary)](#1-용어-설명-glossary)
+1. [용어 설명](#1-용어-설명)
 2. [데이터셋 및 DataLoader 파일 명세](#2-데이터셋-및-dataloader-파일-명세)
 3. [Baseline 아키텍처 및 레이어·차원 구조](#3-baseline-아키텍처-및-레이어차원-구조)
 4. [RPC 전처리 및 Dual-Path 조건 주입 방식](#4-rpc-전처리-및-dual-path-조건-주입-방식)
@@ -25,7 +23,7 @@
 
 ---
 
-## 1. 용어 설명 (Glossary)
+## 1. 용어 설명
 
 | 용어 | 전체 명칭 / 의미 | 본 프로젝트에서의 역할 |
 |---|---|---|
